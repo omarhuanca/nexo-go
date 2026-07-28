@@ -68,8 +68,9 @@ $settings = New-ScheduledTaskSettingsSet `
     -RestartInterval (New-TimeSpan -Minutes 1) `
     -StartWhenAvailable
 
+$userSid = ([System.Security.Principal.WindowsIdentity]::GetCurrent().User).Value
 $principal = New-ScheduledTaskPrincipal `
-    -UserId    $env:USERNAME `
+    -UserId    $userSid `
     -LogonType Interactive `
     -RunLevel  Limited
 
@@ -79,10 +80,10 @@ Register-ScheduledTask `
     -Trigger     $trigger `
     -Settings    $settings `
     -Principal   $principal `
-    -Description "Nexo fiscal agent — WebSocket connection to Nexo server for TaxCore fiscalization" `
+    -Description "Nexo fiscal agent - WebSocket connection to Nexo server for TaxCore fiscalization" `
     -Force | Out-Null
 
-Write-Host "Task '$taskName' registered — agent starts at next logon." -ForegroundColor Green
+Write-Host "Task '$taskName' registered - agent starts at next logon." -ForegroundColor Green
 
 Start-ScheduledTask -TaskName $taskName
 Write-Host ""

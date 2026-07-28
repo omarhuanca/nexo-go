@@ -5,6 +5,7 @@ A Go daemon that runs on the taxpayer's machine. It is the only place where the 
 ## Why it exists
 
 TaxCore explicitly requires that:
+
 1. The **PAC** must not be requested or stored by the software provider (Nexo).
 2. The **PFX** may be stored with the taxpayer's consent, but only on their own machine.
 
@@ -129,19 +130,157 @@ The response contains a `token` field. **Copy it immediately — it is only show
 
 ## File locations
 
-| File | Windows | macOS |
-|---|---|---|
-| Encrypted config | `%AppData%\NexoAgent\config.enc` | `~/Library/Application Support/NexoAgent/config.enc` |
-| Encrypted certificates | `%AppData%\NexoAgent\certs\` | `~/Library/Application Support/NexoAgent/certs/` |
-| Log | `%AppData%\NexoAgent\agent.log` | `~/Library/Application Support/NexoAgent/agent.log` |
+| File                   | Windows                          | macOS                                                |
+| ---------------------- | -------------------------------- | ---------------------------------------------------- |
+| Encrypted config       | `%AppData%\NexoAgent\config.enc` | `~/Library/Application Support/NexoAgent/config.enc` |
+| Encrypted certificates | `%AppData%\NexoAgent\certs\`     | `~/Library/Application Support/NexoAgent/certs/`     |
+| Log                    | `%AppData%\NexoAgent\agent.log`  | `~/Library/Application Support/NexoAgent/agent.log`  |
 
 ## Troubleshooting
 
-| Symptom | Likely cause |
-|---|---|
-| `config: not found — run 'nexo-agent setup' first` | Setup was never run on this machine |
-| `certificate not found` | `nexo-agent cert` was never run, or was run as a different OS user |
-| `tls: no renegotiation` | Fixed in v0.2+ — rebuild with the latest source |
-| `wsagent: disconnected` | Network issue or Reverb restarted — agent reconnects automatically with backoff |
-| `channel auth: HTTP 401` | Agent token is invalid or revoked — re-run `nexo-agent setup` with a new token |
-| Sale stays `pending_fiscal` | Agent is offline — it will reconcile pending tasks on next reconnect |
+| Symptom                                            | Likely cause                                                                    |
+| -------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `config: not found — run 'nexo-agent setup' first` | Setup was never run on this machine                                             |
+| `certificate not found`                            | `nexo-agent cert` was never run, or was run as a different OS user              |
+| `tls: no renegotiation`                            | Fixed in v0.2+ — rebuild with the latest source                                 |
+| `wsagent: disconnected`                            | Network issue or Reverb restarted — agent reconnects automatically with backoff |
+| `channel auth: HTTP 401`                           | Agent token is invalid or revoked — re-run `nexo-agent setup` with a new token  |
+| Sale stays `pending_fiscal`                        | Agent is offline — it will reconcile pending tasks on next reconnect            |
+
+---
+
+## Local development
+
+This section documents a complete, end-to-end setup that connects the agent to a **local Laravel backend** (Herd + Reverb + Postgres) for development and testing. The production install/uninstall flow described above is untouched.
+
+### Prerequisites
+
+- **Windows** with [Herd](https://herdphp.com) installed and a **PHP 8.4** site set up.
+- **Go 1.22+** installed and on `PATH`.
+- The `nexo` Laravel project at `~\Herd\nexo` (so Herd serves it as `https://nexo.test`).
+- The `nexo-go` project (this repo) at `~\Herd\nexo-go`.
+- **Postgres** running with the `nexo` database migrated.
+- A **TaxCore sandbox** `.pfx` certificate, its password, and the **PAC**.
+- A free Reverb port — this guide uses **8090** on developer machines.
+
+> All `~\Herd\…` paths are shorthand for `$env:USERPROFILE\Herd\…`.
+
+### 1. Backend — enable Reverb in `~\Herd\nexo\.env`
+
+Edit `.env` and:
+
+- Change `BROADCAST_CONNECTION=log` to `BROADCAST_CONNECTION=reverb`.
+- Add this block (use any value for the credentials; they only need to be consistent):
+
+```env
+REVERB_APP_ID=nexo-local
+REVERB_APP_KEY=nexo-local-key
+REVERB_APP_SECRET=nexo-local-secret
+REVERB_HOST=127.0.0.1
+REVERB_PORT=8090
+REVERB_SCHEME=http
+REVERB_SERVER_HOST=127.0.0.1
+REVERB_SERVER_PORT=8090
+```
+
+Then pin PHP 8.4 for the project and clear the config cache:
+
+```powershell
+cd ~\Herd\nexo
+herd use php@8.4
+php artisan config:clear
+```
+
+### 2. Start Reverb (leave this terminal open)
+
+```powershell
+cd ~\Herd\nexo
+php artisan reverb:start
+```
+
+It should print `Starting server on 127.0.0.1:8090`.
+
+### 3. Start the queue worker (leave this terminal open)
+
+```powershell
+cd ~\Herd\nexo
+php artisan queue:work --queue=sales,default
+```
+
+### 4. Confirm Herd serves `nexo.test`
+
+Open the Herd app and make sure `nexo` shows as a secured site. Test:
+
+```powershell
+curl.exe -sk -X POST https://nexo.test/api/agent/token -H "Content-Type: application/json" -d "{\"organization_id\":1,\"name\":\"x\"}"
+```
+
+You should get a JSON `{"success":true,"data":{"token":"..."}}`. If you get `HTTP_CODE:000`, the Herd Caddy service is not running.
+
+### 5. Issue an agent token (one-time)
+
+Open `https://nexo.test/api/documentation` (Swagger UI) → find **POST /api/agent/token** → _Try it out_ with:
+
+```json
+{ "organization_id": 1, "name": "my-pc-local" }
+```
+
+Copy the returned `token` — it is shown **only once**.
+
+### 6. Build and configure the agent
+
+```powershell
+cd ~\Herd\nexo-go
+go build -ldflags "-s -w" -o installer\windows\nexo-agent.exe .\cmd\nexo-agent
+
+# Copy the binary to the standard install location
+New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\NexoAgent\bin" | Out-Null
+Copy-Item .\installer\windows\nexo-agent.exe "$env:LOCALAPPDATA\NexoAgent\bin\" -Force
+
+# Save connection settings (use the token from step 5)
+& "$env:LOCALAPPDATA\NexoAgent\bin\nexo-agent.exe" setup -org-id 1 -nexo-url https://nexo.test -token "<TOKEN_FROM_SWAGGER>"
+
+# Store the TaxCore certificate + PAC
+& "$env:LOCALAPPDATA\NexoAgent\bin\nexo-agent.exe" cert -pfx "C:\path\to\cert.pfx" -password "<pfx-password>" -pac "<PAC>"
+```
+
+Open **PowerShell as Administrator** and register the scheduled task so the agent auto-starts at logon:
+
+```powershell
+schtasks /Create /TN "NexoAgent" /TR '"%LOCALAPPDATA%\NexoAgent\bin\nexo-agent.exe"' /SC ONLOGON /RL LIMITED /F
+schtasks /Run   /TN "NexoAgent"
+```
+
+> `%LOCALAPPDATA%` is expanded by schtasks at task-creation time, so the command works for any user. If the task creation fails with **Access is denied**, PowerShell is not elevated — re-run as Administrator. The `setup` and `cert` steps are idempotent.
+
+Verify the agent is live:
+
+```powershell
+Get-Content $env:APPDATA\NexoAgent\agent.log -Tail 5 -Wait
+```
+
+Expected:
+
+```
+nexo-agent 0.2.0 starting (org=1, api=https://nexo.test, reverb=http://127.0.0.1:8090)
+wsagent: connected, socket_id=...
+wsagent: subscribed to private-agent.1
+```
+
+### 7. Common local issues
+
+- **`Failed to listen on "tcp://127.0.0.1:8090"`** — port taken. Change `REVERB_PORT` and `REVERB_SERVER_PORT` in `.env`, run `php artisan config:clear`, restart Reverb.
+- **Agent log: `WebSocket: expected status 101 but got 200`** — something else is answering on the Reverb port (BurpSuite on 8080 is the classic). Check with `netstat -ano | findstr :PORT`.
+- **`channel auth: HTTP 401`** — token wrong or revoked. Generate a new one in Swagger (step 5) and re-run `nexo-agent setup`.
+- **Training invoice rejected by V-SDC (HTTP 400)** — your payload had a `buyerId` or labels other than `['A']`. The developer certificate on the sandbox only signs `invoiceType=3` with `buyer.id = null` and `labels = ['A']`.
+- **Sale stuck in `pending_fiscal` after the agent connects** — the queue worker (step 3) is not running, so `ProcessSaleJob` never executed.
+- **`Access is denied` creating the scheduled task** — PowerShell is not elevated. Re-run as Administrator.
+
+### 8. Switching the agent back to production
+
+```powershell
+& "$env:LOCALAPPDATA\NexoAgent\bin\nexo-agent.exe" setup -org-id 1 -nexo-url https://backendnexo.shop -token "<prod-token>"
+schtasks /End /TN "NexoAgent"; schtasks /Run /TN "NexoAgent"
+```
+
+The PFX + PAC stay loaded (they are keyed by `org_id`); only the backend URL and token change.
